@@ -18,8 +18,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -40,6 +40,12 @@ type fakeBackend struct {
 	requests  map[string]api.Request
 	events    []api.Event
 	streamErr error
+
+	replies       []replyCall
+	replyRes      *api.ReplyResult
+	replyErr      error
+	activity      map[string]api.Activity // nil: 501
+	activityCalls []string
 }
 
 type decideCall struct {
@@ -112,6 +118,39 @@ func (f *fakeBackend) MarkSeen(_ context.Context, id string) error {
 	defer f.mu.Unlock()
 	f.seen = append(f.seen, id)
 	return nil
+}
+
+// Reply and Activity answer 501 like a daemon without those features,
+// unless a test sets replyErr/replyRes or activity.
+func (f *fakeBackend) Reply(_ context.Context, id string, r api.Reply) (api.ReplyResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replies = append(f.replies, replyCall{id, r})
+	if f.replyRes == nil {
+		return api.ReplyResult{}, unsupported
+	}
+	return *f.replyRes, f.replyErr
+}
+
+func (f *fakeBackend) Activity(_ context.Context, id string, q api.ActivityQuery) (api.Activity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activityCalls = append(f.activityCalls, id)
+	a, ok := f.activity[id]
+	if f.activity == nil {
+		return api.Activity{}, unsupported
+	}
+	if !ok {
+		return api.Activity{SessionID: id, Available: false}, nil
+	}
+	return a, nil
+}
+
+var unsupported = &client.APIError{Status: 501, Code: "unsupported", Msg: "not supported here"}
+
+type replyCall struct {
+	id string
+	r  api.Reply
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -226,6 +265,20 @@ func execCmd(t *testing.T, m *Model, cmd tea.Cmd) tea.Msg {
 		t.Fatal("expected a command")
 	}
 	msg := cmd()
+	if b, ok := msg.(tea.BatchMsg); ok {
+		// Run each like the runtime; return the first message for callers
+		// that inspect it.
+		var first tea.Msg
+		for _, c := range b {
+			if c == nil {
+				continue
+			}
+			if got := execCmd(t, m, c); first == nil {
+				first = got
+			}
+		}
+		return first
+	}
 	if msg != nil {
 		m.Update(msg)
 	}
@@ -732,5 +785,50 @@ func TestParseBackground(t *testing.T) {
 	t.Setenv("COLORFGBG", "15;0")
 	if !darkBackground(os.Stdin, os.Stdout, time.Millisecond) {
 		t.Error("COLORFGBG 15;0 is a dark background")
+	}
+}
+
+// Under NO_COLOR the cursor is a "_" that stays on screen, with the key
+// hints, however long the text is and wherever the cursor is.
+func TestInputCursorWithoutColour(t *testing.T) {
+	m, _ := loaded(t, 100, 30)
+	press(m, "n")
+	footer := func() string {
+		lines := strings.Split(m.View(), "\n")
+		return lines[len(lines)-1]
+	}
+	check := func(when, want string) {
+		t.Helper()
+		got := footer()
+		if !strings.Contains(got, want) || !strings.HasSuffix(strings.TrimRight(got, " "), "enter send · esc cancel") {
+			t.Errorf("%s: footer = %q, want %q and the key hints", when, got, want)
+		}
+		if w := lipgloss.Width(got); w > 100 {
+			t.Errorf("%s: footer is %d columns wide", when, w)
+		}
+	}
+	check("empty", "reason: _reason shown to the agent")
+	typeText := func(s string) {
+		for _, r := range s {
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	typeText("use a PR")
+	check("typed", "use a PR_ ")
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	check("moved back", "use a _PR ")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	typeText(strings.Repeat(" and explain why", 40)) // stops at the limit
+	n := len([]rune(m.input.Value()))
+	if n != m.input.CharLimit {
+		t.Fatalf("typed %d characters, limit %d", n, m.input.CharLimit)
+	}
+	tail := m.input.Value()[n-10:]
+	check("longer than the field", tail+"_")
+	m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	check("back at the start", "reason: _use a PR and")
+	if got := len([]rune(m.input.Value())); got != n {
+		t.Errorf("drawing changed the text: %d characters, want %d", got, n)
 	}
 }

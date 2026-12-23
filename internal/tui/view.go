@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 const minWidth = 60
@@ -230,7 +230,7 @@ func (m *Model) rowWhat(r row) string {
 	if s.LastMessage != "" {
 		return oneLine(s.LastMessage)
 	}
-	return string(s.State)
+	return oneLine(string(s.State))
 }
 
 func (m *Model) rowAge(r row) time.Duration {
@@ -250,6 +250,12 @@ func (m *Model) rowHint(r row) (string, lipgloss.Style) {
 			return "sending…", m.st.dim
 		}
 		if r.req.Status == api.RequestOpen {
+			switch r.req.Checkpoint {
+			case api.CheckpointQuestion:
+				return "held · answer ⏎", m.st.key
+			case api.CheckpointPlan:
+				return "held · review ⏎", m.st.key
+			}
 			return "held · y a n", m.st.key
 		}
 		if attachable(r.sess) {
@@ -339,12 +345,20 @@ func (m *Model) View() string {
 		out = append(out, m.st.banner.Render(fit(" "+b, w)))
 	}
 	listH, detailH := m.layout()
-	switch m.mode {
-	case modeHelp:
+	switch {
+	case m.mode == modeHelp:
 		out = append(out, m.viewHelp(w, listH+detailH)...)
-	case modeExplain:
+	case m.mode == modeExplain:
 		out = append(out, m.viewExplain(w, listH+detailH)...)
+	case m.mode == modeQuestion || m.mode == modeOther || (m.mode == modeDeny && m.ask.id != ""):
+		out = append(out, m.viewQuestion(w, listH+detailH)...)
+	case m.mode == modePlan || (m.mode == modeChanges && !m.ask.fromList):
+		out = append(out, m.viewPlan(w, listH+detailH)...)
 	default:
+		if m.hold.on && m.hold.shown.IsZero() {
+			// The selection the person didn't choose is on screen from now.
+			m.hold.shown = m.opts.Now()
+		}
 		lines, idx := m.listLines(w)
 		sel, top := selLines(idx, m.cursor)
 		start, end, up, down := window(len(lines), listH, m.scroll, sel, top)
@@ -394,7 +408,7 @@ func padLines(lines []string, h int) string {
 func (m *Model) viewHeader(w int) string {
 	left := " " + m.st.brand.Render("pilothouse")
 	if m.machine != "" {
-		left += m.st.dim.Render("  " + m.machine)
+		left += m.st.dim.Render("  " + oneLine(m.machine))
 	}
 	// Presence: where requests go right now.
 	var pres string
@@ -476,37 +490,29 @@ func (m *Model) viewFlash(w int) string {
 
 type keyHint struct{ key, desc string }
 
-func (m *Model) denyInputView() string {
+// inputView is the text field. Without colours its cursor, which is drawn in
+// reverse video, can't be seen, so a "_" is put in the text at the cursor.
+// It goes into a copy of the field, which keeps scrolling, padding and the
+// placeholder as they are.
+func (m *Model) inputView() string {
 	if m.st.r.ColorProfile() != termenv.Ascii {
 		return m.input.View()
 	}
-	val := []rune(m.input.Value())
-	pos := m.input.Position()
-	if pos < 0 {
-		pos = 0
+	in, val, pos := m.input, []rune(m.input.Value()), m.input.Position()
+	if len(val) == 0 {
+		in.Placeholder = "_" + in.Placeholder
+		return in.View()
 	}
-	if pos > len(val) {
-		pos = len(val)
-	}
-	v := "_"
-	if len(val) > 0 {
-		v = string(val[:pos]) + "_" + string(val[pos:])
-	}
-	if m.input.Width > 0 {
-		vw := lipgloss.Width(v)
-		if vw < m.input.Width {
-			v += strings.Repeat(" ", m.input.Width-vw)
-		}
-	}
-	return v
+	in.CharLimit = 0 // the "_" must not push out the last character
+	in.SetValue(string(val[:pos]) + "_" + string(val[pos:]))
+	in.SetCursor(pos + 1) // scrolls until the "_" itself is in view
+	in.SetCursor(pos)
+	return in.View()
 }
 
 func (m *Model) viewFooter(w int) string {
-	if m.mode == modeDeny {
-		label := m.st.warn.Render(" Deny "+shortID(m.denyID)) + m.st.dim.Render(" reason: ")
-		tail := m.st.dim.Render("  enter send · esc cancel")
-		m.input.Width = max(10, w-lipgloss.Width(label)-lipgloss.Width(tail)-2)
-		return fit(label+m.denyInputView()+tail, w)
+	if m.typing() {
+		return m.inputFooter(w)
 	}
 	var hints []keyHint
 	switch m.mode {
@@ -514,15 +520,24 @@ func (m *Model) viewFooter(w int) string {
 		hints = []keyHint{{"esc", "back"}, {"q", "quit"}}
 	case modeExplain:
 		hints = []keyHint{{"esc", "back"}, {"q", "quit"}}
+	case modeQuestion, modePlan:
+		hints = m.askHints()
 	default:
 		r := m.selected()
 		switch {
+		case r != nil && r.req != nil && r.req.Status == api.RequestOpen && r.req.Checkpoint == api.CheckpointQuestion:
+			hints = append(hints, keyHint{"enter", "answer"}, keyHint{"n", "decline"})
+		case r != nil && r.req != nil && r.req.Status == api.RequestOpen && r.req.Checkpoint == api.CheckpointPlan:
+			hints = append(hints, keyHint{"enter", "read"}, keyHint{"y", "approve"}, keyHint{"n", "request changes"})
 		case r != nil && r.req != nil && r.req.Status == api.RequestOpen:
 			hints = append(hints, keyHint{"y", "allow"}, keyHint{"a", "allow for session"}, keyHint{"n", "deny"})
 		case r != nil && attachable(r.sess):
 			hints = append(hints, keyHint{"enter", "attach"})
 		case r != nil:
 			hints = append(hints, keyHint{"enter", "details"})
+		}
+		if s := m.selectedSession(); s != nil && s.Caps.Reply && s.State != api.StateExited {
+			hints = append(hints, keyHint{"r", "reply"})
 		}
 		hints = append(hints, keyHint{"e", "explain"}, keyHint{"p", "presence"}, keyHint{"?", "help"}, keyHint{"q", "quit"})
 	}
@@ -568,6 +583,9 @@ func (m *Model) viewDetail(w, h int) []string {
 		return fill(nil, h)
 	}
 	inner := w - 4
+	if asks(r.req) {
+		return m.detailAsk(r, w, h)
+	}
 	if r.req != nil {
 		q := r.req
 		status := "held for you"
@@ -584,7 +602,7 @@ func (m *Model) viewDetail(w, h int) []string {
 		lines = append(lines, m.rule(title, w))
 		// The summary usually restates the command; show it only when it
 		// adds something (file edits, MCP calls).
-		if q.Summary != "" && (q.Command == "" || !strings.Contains(q.Summary, oneLine(q.Command))) {
+		if q.Summary != "" && (q.Command == "" || !strings.Contains(oneLine(q.Summary), oneLine(q.Command))) {
 			lines = append(lines, "  "+m.st.bold.Render(trunc(oneLine(q.Summary), inner)))
 		}
 		var body []string
@@ -609,9 +627,9 @@ func (m *Model) viewDetail(w, h int) []string {
 		loc := where(r.sess, q.Cwd) + "  " + m.st.dim.Render(ShortPath(q.Cwd))
 		lines = append(lines, m.labelLine("where", loc, w))
 		if q.PolicyRule != "" {
-			lines = append(lines, m.labelLine("rule", q.PolicyRule+m.st.dim.Render(" · your policy asks a person for this"), w))
+			lines = append(lines, m.labelLine("rule", oneLine(q.PolicyRule)+m.st.dim.Render(" · your policy asks a person for this"), w))
 		} else {
-			lines = append(lines, m.labelLine("tool", q.Tool, w))
+			lines = append(lines, m.labelLine("tool", oneLine(q.Tool), w))
 		}
 		if r.sess != nil && r.sess.LastMessage != "" {
 			lines = append(lines, m.labelLine("said", "“"+oneLine(r.sess.LastMessage)+"”", w))
@@ -623,12 +641,12 @@ func (m *Model) viewDetail(w, h int) []string {
 	}
 
 	s := r.sess
-	state := string(s.State)
+	state := oneLine(string(s.State))
 	if s.BlockKind != "" {
-		state += " (" + string(s.BlockKind) + ")"
+		state += " (" + oneLine(string(s.BlockKind)) + ")"
 	}
 	_, gst := m.rowGlyph(*r)
-	title := m.st.bold.Render(shortID(s.ID)) + m.st.dim.Render(" · "+agentName(s.Agent)+" · "+string(s.Mode)+" · ") +
+	title := m.st.bold.Render(shortID(s.ID)) + m.st.dim.Render(" · "+agentName(s.Agent)+" · "+oneLine(string(s.Mode))+" · ") +
 		gst.Render(state) + m.st.dim.Render(" for "+Age(m.rowAge(*r)))
 	lines = append(lines, m.rule(title, w))
 	lines = append(lines, "  "+m.st.bold.Render(trunc(m.rowWhat(*r), inner)))
@@ -652,19 +670,33 @@ func (m *Model) viewDetail(w, h int) []string {
 			lines = append(lines, m.labelLine(label, l, w))
 		}
 	}
-	src := string(s.StateLayer)
+	src := oneLine(string(s.StateLayer))
 	if src == "" {
 		src = "unknown source"
 	}
-	lines = append(lines, m.labelLine("state", state+m.st.dim.Render(" · from "+src+" · e to explain"), w))
+	var tail []string
+	tail = append(tail, m.labelLine("state", state+m.st.dim.Render(" · from "+src+" · e to explain"), w))
 	switch {
 	case s.State == api.StateBlocked && attachable(s):
-		lines = append(lines, "  "+m.st.warn.Render("Answer it in the agent: press enter to attach"))
+		tail = append(tail, "  "+m.st.warn.Render("Answer it in the agent: press enter to attach"))
 	case s.State == api.StateBlocked:
-		lines = append(lines, "  "+m.st.warn.Render(trunc("Answer it in the terminal where the agent runs", inner)))
+		tail = append(tail, "  "+m.st.warn.Render(trunc("Answer it in the terminal where the agent runs", inner)))
 	case attachable(s):
-		lines = append(lines, "  "+m.st.dim.Render("enter to attach · ctrl+\\ detaches"))
+		hint := "enter to attach · ctrl+\\ detaches"
+		if s.Caps.Reply {
+			hint += " · r to reply"
+		}
+		tail = append(tail, "  "+m.st.dim.Render(hint))
+	case s.Caps.Reply && s.State != api.StateExited:
+		tail = append(tail, "  "+m.st.dim.Render("r to reply"))
 	}
+	// The latest activity fills whatever room is left.
+	room := h - len(lines) - len(tail)
+	if !m.expanded {
+		room = min(room, 3)
+	}
+	lines = append(lines, m.activityLines(s.ID, w, room)...)
+	lines = append(lines, tail...)
 	return fill(lines, h)
 }
 
@@ -685,13 +717,15 @@ func (m *Model) viewHelp(w, h int) []string {
 	lines := []string{
 		m.rule(m.st.bold.Render("Keys"), w),
 		k("j k  ↑ ↓", "move"),
-		k("y", "allow once"),
+		k("y", "allow once · approve a plan"),
 		k("a", "allow for the rest of this session"),
-		k("n", "deny (type an optional reason, enter sends)"),
-		k("enter", "attach to a wrapped session, or show more detail"),
+		k("n", "deny · decline a question · ask for changes to a plan"),
+		k("enter", "answer a question, read a plan, attach to a wrapped session, or more detail"),
+		k("1-9", "answer a question with that option"),
+		k("r", "reply to a session that takes replies"),
 		k("e", "explain why a session is in its state"),
 		k("p", "presence: auto → here → away"),
-		k("r", "reload from the daemon"),
+		k("R", "reload from the daemon"),
 		k("?", "this help · q quits"),
 		"",
 		m.rule(m.st.bold.Render("Presence"), w),
@@ -699,7 +733,7 @@ func (m *Model) viewHelp(w, h int) []string {
 		k("away", "requests are held and sent to your paired phone"),
 		k("auto", "here or away from keyboard and mouse idle time"),
 		"",
-		"   " + m.st.dim.Render(trunc("From any shell: pilothouse approve <id> · pilothouse deny <id> -m \"why\" · pilothouse ls", w-4)),
+		"   " + m.st.dim.Render(trunc("From any shell: pilothouse approve <id> · deny <id> -m \"why\" · answer <id> <answer> · ls", w-4)),
 	}
 	return fill(lines, h)
 }
@@ -715,22 +749,22 @@ func (m *Model) viewExplain(w, h int) []string {
 		ex := m.explain
 		s := ex.Session
 		lines = append(lines, m.rule(m.st.bold.Render("Explain "+shortID(s.ID))+m.st.dim.Render(" · "+agentName(s.Agent)+" · "+where(&s, "")), w))
-		state := string(s.State)
+		state := oneLine(string(s.State))
 		if s.BlockKind != "" {
-			state += " (" + string(s.BlockKind) + ")"
+			state += " (" + oneLine(string(s.BlockKind)) + ")"
 		}
-		lines = append(lines, m.labelLine("state", m.st.bold.Render(state)+m.st.dim.Render(" · picked by: ")+ex.Rule, w))
+		lines = append(lines, m.labelLine("state", m.st.bold.Render(state)+m.st.dim.Render(" · picked by: ")+oneLine(ex.Rule), w))
 		if s.StateDetail != "" {
-			lines = append(lines, m.labelLine("detail", s.StateDetail, w))
+			lines = append(lines, m.labelLine("detail", oneLine(s.StateDetail), w))
 		}
 		lines = append(lines, "")
 		lines = append(lines, "  "+m.st.section.Render(fmt.Sprintf("%-10s %-10s %-20s %s", "WHEN", "LAYER", "STATE", "EVIDENCE")))
 		for _, e := range ex.Evidence {
-			st := string(e.State)
+			st := oneLine(string(e.State))
 			if e.Kind != "" {
-				st += "/" + string(e.Kind)
+				st += "/" + oneLine(string(e.Kind))
 			}
-			line := fmt.Sprintf("%-10s %-10s %-20s %s", Age(m.now.Sub(e.At))+" ago", e.Layer, st, oneLine(e.Detail))
+			line := fmt.Sprintf("%-10s %-10s %-20s %s", Age(m.now.Sub(e.At))+" ago", oneLine(string(e.Layer)), st, oneLine(e.Detail))
 			style := m.st.text
 			if !e.Fresh {
 				style = m.st.faint
@@ -765,7 +799,7 @@ func (m *Model) viewNotLoaded(w, h int) string {
 	} else {
 		body = []string{" " + m.st.brand.Render("pilothouse"), "", "   " + m.st.dim.Render("Connecting to the Pilothouse daemon…")}
 		if m.connErr != nil {
-			body = append(body, "", "   "+m.st.warn.Render(trunc(m.connErr.Error(), w-6)), "   "+m.st.dim.Render("Retrying · q to quit"))
+			body = append(body, "", "   "+m.st.warn.Render(trunc(oneLine(m.connErr.Error()), w-6)), "   "+m.st.dim.Render("Retrying · q to quit"))
 		}
 	}
 	top := max(0, (h-len(body))/3)
