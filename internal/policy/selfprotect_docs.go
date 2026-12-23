@@ -7,17 +7,22 @@ import (
 	"strings"
 )
 
-// A here-document that cat or tee only saves to a file is text, often source
-// code, and not something the call runs. Reading it as one shell text goes
-// wrong: an apostrophe in a comment opens a quote that joins the lines after
-// it into one huge "argument", and the braces in that look like a wildcard
-// too wide to check. savedDocs sets such bodies aside, and savedText checks
-// them.
+// The text of a here-document is often source code: a file that cat or tee
+// saves, a script for python3, a commit message. Reading it as one shell
+// text goes wrong: an apostrophe in a comment opens a quote that joins the
+// lines after it into one huge "argument", and the braces in that look like
+// a wildcard too wide to check. textDocs sets such bodies aside, and
+// readText checks them. A body that a shell may run stays with the commands.
 
-// savedDocs returns s without the bodies of the here-documents that are only
-// saved to a file, those bodies, and the command substitutions the shell
-// runs while expanding them. Anything it is not sure about stays in code.
-func savedDocs(s string) (code string, texts, subs []string) {
+// docText is a here-document body and how the call uses it, for the message.
+type docText struct{ use, body string }
+
+// textDocs returns s without the bodies of the here-documents that are not
+// run as shell commands, those bodies, and the command substitutions the
+// shell runs while expanding them. With runs set, something on the line may
+// run text as commands, and only bodies saved to a file are set aside.
+// Anything it is not sure about stays in code.
+func textDocs(s string, runs bool) (code string, texts []docText, subs []string) {
 	if !strings.Contains(s, "<<") {
 		return s, nil, nil
 	}
@@ -26,7 +31,10 @@ func savedDocs(s string) (code string, texts, subs []string) {
 	from := 0
 	for i := range p.cmds {
 		pipedOn := i+1 < len(p.cmds) && p.cmds[i+1].pipedIn
-		if pipedOn || !savesToFile(&p.cmds[i]) {
+		use := "passes"
+		if !pipedOn && savesToFile(&p.cmds[i]) {
+			use = "saves"
+		} else if runs {
 			continue
 		}
 		for _, r := range p.cmds[i].redirs {
@@ -40,7 +48,7 @@ func savedDocs(s string) (code string, texts, subs []string) {
 			}
 			b.WriteString(s[from:r.start])
 			from = r.end
-			texts = append(texts, r.body)
+			texts = append(texts, docText{use, r.body})
 			if r.expands {
 				var run shParse
 				docSubs(r.body, &run)
@@ -50,6 +58,93 @@ func savedDocs(s string) (code string, texts, subs []string) {
 	}
 	b.WriteString(s[from:])
 	return b.String(), texts, subs
+}
+
+// runsText reports whether a command in s may run text it is given as shell
+// commands: a shell that reads its input or a computed script, eval, a
+// program only known at run time. It looks at the whole line, not at which
+// command gets which text, so it says yes too often rather than too rarely.
+func runsText(s string) bool {
+	p := parseShellDocs(s)
+	inVar := slices.ContainsFunc(p.cmds, func(c shCmd) bool { return putsTextInVar(&c) })
+	return slices.ContainsFunc(p.cmds, func(c shCmd) bool { return mayRunText(&c, inVar) })
+}
+
+// putsTextInVar: `x=$(cat <<EOF …)` or `read x <<EOF`, after which `$x`
+// runs the text.
+func putsTextInVar(c *shCmd) bool {
+	return slices.ContainsFunc(c.words, func(w string) bool {
+		return w == "read" || w == "mapfile" || w == "readarray" || (isAssignment(w) && strings.Contains(w, "<<"))
+	})
+}
+
+func mayRunText(c *shCmd, inVar bool) bool {
+	fed := c.pipedIn
+	for _, r := range c.redirs {
+		if strings.Contains(r.target, ">(") {
+			return true
+		}
+		fed = fed || strings.HasPrefix(r.op, "<")
+	}
+	first := true // no program yet, only NAME=value and wrappers
+	for i, w := range c.words {
+		if strings.Contains(w, ">(") {
+			return true
+		}
+		base := cmdBase(w)
+		switch _, wrapper := wrappers[base]; {
+		case base == "eval" || base == "ssh" || base == "su" || base == "parallel":
+			return true
+		case base == "source" || (first && base == "."):
+			if i+1 < len(c.words) && computedScript(c.words[i+1]) {
+				return true
+			}
+		case shells[base]:
+			if shellRunsText(c.words[i+1:], fed || slices.Contains(c.words[:i], "xargs")) {
+				return true
+			}
+		case first && !isAssignment(w) && strings.ContainsAny(w, "$`"):
+			// `"$CHROME" --headless` gets no text; `$SHELL <<EOF` does.
+			if fed || inVar || slices.ContainsFunc(c.words[i:], computedScript) {
+				return true
+			}
+		case first && (wrapper || base == "env" || isAssignment(w) || strings.HasPrefix(w, "-")):
+			continue
+		}
+		first = false
+	}
+	return false
+}
+
+// shellRunsText: a shell called with args runs text from elsewhere: its
+// input, or a script that is put together at run time. fed says that its
+// input is text from the line.
+func shellRunsText(args []string, fed bool) bool {
+	hasC := false
+	for j := 0; j < len(args); j++ {
+		w := args[j]
+		switch {
+		case (w == "-o" || w == "+o") && j+1 < len(args):
+			j++
+		case strings.HasPrefix(w, "--"):
+		case strings.HasPrefix(w, "-") || strings.HasPrefix(w, "+"):
+			if strings.ContainsRune(w[1:], 's') {
+				return true
+			}
+			hasC = hasC || strings.ContainsRune(w[1:], 'c')
+		case hasC:
+			return fed || strings.ContainsAny(w, "$`")
+		default:
+			return computedScript(w)
+		}
+	}
+	return true
+}
+
+// computedScript: the script file w is not a plain file: a process or
+// command substitution, or a device such as /dev/stdin.
+func computedScript(w string) bool {
+	return !isFileTarget(w) || w == "-" || strings.ContainsRune(w, '`') || strings.Contains(w, "$(")
 }
 
 // savesToFile: the command is cat or tee, and everything it prints goes to a
@@ -105,17 +200,18 @@ func isFileTarget(p string) bool {
 	return p == "/dev/null" || (!strings.HasPrefix(p, "/dev/") && !strings.HasPrefix(p, "/proc/"))
 }
 
-// savedText checks the text of a file the call saves. The call doesn't run
-// it, but something may later, so each line is still read as a command: on
-// its own, so that a quote can't join it to the lines after it, and without
-// expanding wildcards, which source code is full of. A command or protected
-// path written out plainly is held; a disguised one is not.
-func (a *spAnalyzer) savedText(text, cwd string, depth int) {
-	saved, vars := a.saved, maps.Clone(a.vars)
-	a.saved = true
-	defer func() { a.saved, a.vars = saved, vars }()
+// readText checks the text of a here-document that isn't run as shell
+// commands. A saved file may be run later, and a program may run part of
+// what it is given, so each line is still read as a command: on its own, so
+// that a quote can't join it to the lines after it, and without expanding
+// wildcards, which source code is full of. A command or protected path
+// written out plainly is held; a disguised one is not.
+func (a *spAnalyzer) readText(t docText, cwd string, depth int) {
+	use, vars := a.text, maps.Clone(a.vars)
+	a.text = t.use
+	defer func() { a.text, a.vars = use, vars }()
 
-	for line := range strings.SplitSeq(strings.ReplaceAll(text, "\\\n", ""), "\n") {
+	for line := range strings.SplitSeq(strings.ReplaceAll(t.body, "\\\n", ""), "\n") {
 		p := parseShell(line)
 		for i := range p.cmds {
 			a.command(&p.cmds[i], &cwd, depth)

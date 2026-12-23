@@ -158,6 +158,22 @@ var readerWriteFlags = map[string][]string{
 	"find": {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"},
 }
 
+// gitReaders are git subcommands that don't change the files they name:
+// `git log -- .claude/settings.json`. The diff family can write with
+// --output. `git status` stays out: it takes no file in normal use.
+var gitReaders = map[string]bool{
+	"log": true, "show": true, "diff": true, "blame": true, "check-ignore": true, "ls-files": true,
+	"ls-tree": true, "rev-parse": true, "add": true, "commit": true,
+}
+
+func gitOnlyReads(args []string) bool {
+	return len(args) > 0 && gitReaders[args[0]] && !hasAnyFlag(args, []string{"--output"})
+}
+
+// ownPatterns are programs that expand wildcards themselves, so quoting one
+// doesn't make it plain text: `git checkout main -- '.claude/*'`.
+var ownPatterns = map[string]bool{"git": true, "hg": true, "rsync": true, "scp": true, "sftp": true, "tar": true, "bsdtar": true, "unzip": true, "zip": true, "7z": true}
+
 // spAnalyzer inspects one tool call for the self-protection rule.
 type spAnalyzer struct {
 	home           string
@@ -174,8 +190,12 @@ type spAnalyzer struct {
 	// brace list rather than a path written out; unchecked when that
 	// pattern stands for more names than were looked at.
 	pattern, unchecked bool
-	// saved: the lines being read are from a file the call only saves.
-	saved bool
+	// text is set while reading the lines of a here-document that is not
+	// run as shell commands: how the call uses it ("saves", "passes").
+	text string
+	// runsText: something on the line may run text as shell commands
+	// (`… | sh`, `eval`), so here-documents are read as commands.
+	runsText bool
 }
 
 const maxShellDepth = 8
@@ -183,8 +203,8 @@ const maxShellDepth = 8
 func (a *spAnalyzer) hit(format string, args ...any) {
 	if a.reason == "" {
 		a.reason = fmt.Sprintf(format, args...)
-		if a.saved {
-			a.reason = "saves text with a line that " + a.reason
+		if a.text != "" {
+			a.reason = a.text + " text with a line that " + a.reason
 		}
 	}
 }
@@ -224,7 +244,10 @@ func (a *spAnalyzer) analyze(s, cwd string, depth int) {
 	if depth > maxShellDepth || a.reason != "" {
 		return
 	}
-	code, texts, subs := savedDocs(s)
+	outer := a.runsText
+	defer func() { a.runsText = outer }()
+	a.runsText = outer || runsText(s)
+	code, texts, subs := textDocs(s, a.runsText)
 	// First as the shell reads it, with here-document bodies set aside, so
 	// that a quote in a body can't hide the commands after it. Then with
 	// the bodies read as commands too, which finds what they may run.
@@ -255,7 +278,7 @@ func (a *spAnalyzer) analyze(s, cwd string, depth int) {
 		}
 	}
 	for _, text := range texts {
-		a.savedText(text, end, depth+1)
+		a.readText(text, end, depth+1)
 	}
 }
 
@@ -269,7 +292,7 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 		if (r.op == ">&" || r.op == "<&") && (isDigits(r.target) || r.target == "-") {
 			continue // fd duplication (2>&1), not a file
 		}
-		if p, ok := a.protectedArg(r.target, *cwd); ok {
+		if p, ok := a.protectedArg(r.target, *cwd, r.glob); ok {
 			if a.pattern {
 				a.hit("writes to %s, %s", r.target, a.canName(p))
 			} else {
@@ -311,11 +334,11 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 		a.assign(words) // only NAME=value words: they set shell variables
 		return
 	}
-	w, args := words[i], words[i+1:]
+	w, args, globs := words[i], words[i+1:], cmd.globs[i+1:]
 	base := cmdBase(w)
 	switch {
 	case base == "pilothouse":
-		a.pilothouse(args, viaXargs, dir, depth)
+		a.pilothouse(args, globs, viaXargs, dir, depth)
 		return
 	case shells[base]:
 		a.shell(cmd, args, dir, depth)
@@ -333,7 +356,7 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 	case declarers[base]:
 		a.assign(args)
 	case base == "find":
-		a.findExec(args, dir, depth)
+		a.findExec(args, globs, dir, depth)
 	case interpreters[base]:
 		a.indirect = true
 	case strings.ContainsRune(w, '$'):
@@ -347,12 +370,12 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 			a.indirect = true
 		}
 	}
-	if readers[base] && !hasAnyFlag(args, readerWriteFlags[base]) {
+	if readers[base] && !hasAnyFlag(args, readerWriteFlags[base]) || base == "git" && gitOnlyReads(args) {
 		return
 	}
 	// Taking a whole directory away takes the protected files in it.
 	for _, arg := range treeArgs(base, args) {
-		if a.saved && strings.ContainsAny(arg, "*?[{") {
+		if a.text != "" && strings.ContainsAny(arg, "*?[{") {
 			continue
 		}
 		if p := a.roots.heldBy(absPath(a.expandVars(arg), dir, a.home), a.dotGlobs()); p != "" {
@@ -360,8 +383,8 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 			return
 		}
 	}
-	for _, arg := range args {
-		if p, ok := a.protectedArg(arg, dir); ok {
+	for j, arg := range args {
+		if p, ok := a.protectedArg(arg, dir, globs[j] || (ownPatterns[base] && !strings.ContainsFunc(arg, unicode.IsSpace))); ok {
 			if a.pattern {
 				a.hit("runs %s on %s, %s", base, arg, a.canName(p))
 			} else if isBareWord(arg) {
@@ -465,7 +488,7 @@ func protectedKind(p, pilothouseHome string) string {
 }
 
 // pilothouse checks a pilothouse invocation for an admin subcommand.
-func (a *spAnalyzer) pilothouse(args []string, viaXargs bool, cwd string, depth int) {
+func (a *spAnalyzer) pilothouse(args []string, globs []bool, viaXargs bool, cwd string, depth int) {
 	unknown := 0
 	for j := 0; j < len(args); j++ {
 		w := args[j]
@@ -487,7 +510,7 @@ func (a *spAnalyzer) pilothouse(args []string, viaXargs bool, cwd string, depth 
 		if w == "run" {
 			// `pilothouse run [-n name] [-d] [--task id] [--] cmd…`
 			rest := skipOptions(args, j+1, map[string]bool{"-n": true, "--name": true, "--task": true})
-			a.analyze(shellJoin(args[rest:]), cwd, depth+1)
+			a.analyze(shellJoin(args[rest:], globs[rest:]), cwd, depth+1)
 			return
 		}
 		if otherCommands[w] {
@@ -574,7 +597,7 @@ func (a *spAnalyzer) skipEnv(words []string, i int, cwd *string, depth int) int 
 }
 
 // findExec analyses `find … -exec cmd {} ;` command templates.
-func (a *spAnalyzer) findExec(args []string, cwd string, depth int) {
+func (a *spAnalyzer) findExec(args []string, globs []bool, cwd string, depth int) {
 	for j := 0; j < len(args); j++ {
 		switch args[j] {
 		case "-exec", "-execdir", "-ok", "-okdir":
@@ -584,7 +607,7 @@ func (a *spAnalyzer) findExec(args []string, cwd string, depth int) {
 			for k < len(args) && args[k] != ";" && !(args[k] == "+" && args[k-1] == "{}") {
 				k++
 			}
-			a.analyze(shellJoin(args[j+1:k]), cwd, depth+1)
+			a.analyze(shellJoin(args[j+1:k], globs[j+1:k]), cwd, depth+1)
 			j = k
 		}
 	}
@@ -664,8 +687,10 @@ func (a *spAnalyzer) rootForms() []string {
 
 // protectedArg resolves a command argument as a path (also the value of
 // --opt=value and dd's of=) and reports whether it is protected. The path
-// comes back absolute.
-func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
+// comes back absolute. glob says that a *, ?, [ or { in arg can stand for
+// other names: quoted, the shell passes it on as written, as in the code
+// after `node -e`.
+func (a *spAnalyzer) protectedArg(arg, cwd string, glob bool) (string, bool) {
 	if arg == "" || arg == "-" {
 		return "", false
 	}
@@ -677,6 +702,7 @@ func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
 	}
 	a.pattern, a.unchecked = false, false
 	for _, c := range cands {
+		written := c
 		c = a.expandVars(c)
 		p := absPath(c, cwd, a.home)
 		if a.roots.has(foldPath(p)) {
@@ -684,7 +710,11 @@ func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
 		}
 		// The shell expands globs and brace lists before the command
 		// runs: `rm ~/.pilot*/policy.yaml` never names the directory.
-		if !a.saved && strings.ContainsAny(p, "*?[{") {
+		// A pattern can also come from a variable's value or from an
+		// earlier `cd ~/.pilot*`. A word with a space in it was quoted.
+		expands := glob || ((c != written || strings.ContainsAny(cwd, "*?[{")) &&
+			!strings.ContainsFunc(written, unicode.IsSpace))
+		if a.text == "" && expands && strings.ContainsAny(p, "*?[{") {
 			m, unchecked := a.roots.patternHit(p, a.dotGlobs())
 			if unchecked {
 				m = p
@@ -819,7 +849,7 @@ func skipOptions(words []string, i int, valueFlags map[string]bool) int {
 			return i
 		}
 	}
-	return i
+	return min(i, len(words)) // the last option may lack its value
 }
 
 func firstNonFlag(words []string) string {
@@ -859,19 +889,24 @@ func hasAnyFlag(args, flags []string) bool {
 
 func isLetter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
-// shellJoin re-quotes words so they can be re-parsed as one command.
-func shellJoin(words []string) string {
+// shellJoin re-quotes words so they can be re-parsed as one command. The
+// pattern characters of a word the shell expands (globs[i]) stay unquoted.
+func shellJoin(words []string, globs []bool) string {
 	var b strings.Builder
 	for i, w := range words {
 		if i > 0 {
 			b.WriteByte(' ')
 		}
-		b.WriteByte('\'')
-		b.WriteString(strings.ReplaceAll(w, "'", `'\''`))
-		b.WriteByte('\'')
+		q := "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		if globs[i] {
+			q = unquotePattern.Replace(q)
+		}
+		b.WriteString(q)
 	}
 	return b.String()
 }
+
+var unquotePattern = strings.NewReplacer("*", "'*'", "?", "'?'", "[", "'['", "]", "']'", "{", "'{'", "}", "'}'", ",", "','")
 
 // tildePath shortens p for messages.
 func tildePath(p, home string) string {
